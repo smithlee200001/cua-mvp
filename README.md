@@ -2,6 +2,8 @@
 
 纯 Rust 开发的桌面端 Computer Use 智能体（后端编排 + OS 原生驱动 + `iced` 桌面 UI 全栈 Rust）。
 
+> 完整的行业调研、三级路由架构设计与演进路线请见：[docs/design-and-roadmap.md](docs/design-and-roadmap.md)
+
 ## 架构概览
 
 ```text

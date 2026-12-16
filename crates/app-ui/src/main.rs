@@ -1,8 +1,13 @@
 use agent_core::{AgentEvent, AgentOrchestrator, ConfirmationRequest};
 use iced::widget::{
-    button, column, container, horizontal_rule, row, scrollable, text, text_input, Space,
+    button, column, container, horizontal_rule, row, scrollable, text_input, Space,
 };
-use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
+use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
+
+/// 封装 text 控件，强制开启 Shaping::Advanced 以正确渲染中文、全角标点与 Emoji
+fn text<'a>(fragment: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    iced::widget::text(fragment).shaping(iced::widget::text::Shaping::Advanced)
+}
 use llm_client::{LlmConfig, OpenAiCompatibleClient};
 use os_driver::{create_default_driver, OsDriver};
 use std::sync::Arc;
@@ -38,11 +43,15 @@ pub fn main() -> iced::Result {
         )
         .init();
 
-    iced::application("Computer Use - Rust Desktop Agent", App::update, App::view)
+    let app = iced::application("Computer Use - Rust Desktop Agent", App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
-        .window_size((820.0, 620.0))
-        .run_with(App::new)
+        .window_size((820.0, 620.0));
+
+    #[cfg(target_os = "macos")]
+    let app = app.default_font(Font::with_name("PingFang SC"));
+
+    app.run_with(App::new)
 }
 
 #[derive(Debug, Clone)]
