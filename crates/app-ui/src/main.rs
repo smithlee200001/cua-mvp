@@ -1,6 +1,6 @@
 use agent_core::{AgentEvent, AgentOrchestrator, ConfirmationRequest};
 use iced::widget::{
-    button, column, container, horizontal_rule, row, scrollable, text_input, Space,
+    button, column, container, row, rule, scrollable, text_input, Space,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
 
@@ -43,7 +43,8 @@ pub fn main() -> iced::Result {
         )
         .init();
 
-    let app = iced::application("Computer Use - Rust Desktop Agent", App::update, App::view)
+    let app = iced::application(App::new, App::update, App::view)
+        .title("Computer Use - Rust Desktop Agent")
         .subscription(App::subscription)
         .theme(App::theme)
         .window_size((820.0, 620.0));
@@ -51,7 +52,7 @@ pub fn main() -> iced::Result {
     #[cfg(target_os = "macos")]
     let app = app.default_font(Font::with_name("PingFang SC"));
 
-    app.run_with(App::new)
+    app.run()
 }
 
 #[derive(Debug, Clone)]
@@ -372,7 +373,7 @@ impl App {
 
         let mut header_row = row![
             text("Computer Use (Rust + iced)").size(20),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             perm_label,
         ]
         .spacing(10)
@@ -391,7 +392,7 @@ impl App {
                     .on_press(Message::ToggleSettings),
             );
 
-        let mut content = column![header_row, horizontal_rule(1)].spacing(12);
+        let mut content = column![header_row, rule::horizontal(1)].spacing(12);
 
         if self.show_settings {
             let settings_panel = container(
@@ -462,7 +463,7 @@ impl App {
             button(text("列出正在运行的应用").size(12))
                 .on_press(Message::QuickPrompt("列出当前正在运行的应用".into()))
                 .style(button::secondary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             button(text("清空日志").size(12))
                 .on_press(Message::ClearLogs)
                 .style(button::secondary),

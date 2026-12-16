@@ -72,6 +72,10 @@ impl OsDriver for MacOsDriver {
     }
 
     async fn open_accessibility_settings(&self) -> Result<()> {
+        // 先调用 macOS 原生授权提示，让系统自动把实际归属的宿主进程加入辅助功能列表
+        let ax = Arc::clone(&self.ax);
+        let _ = tokio::task::spawn_blocking(move || ax.prompt_accessibility_permission()).await;
+
         Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .status()

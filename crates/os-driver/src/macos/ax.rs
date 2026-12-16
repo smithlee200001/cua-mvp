@@ -10,6 +10,7 @@ use std::sync::Mutex;
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
+type CFDictionaryRef = *const c_void;
 type CFBooleanRef = *const c_void;
 type CFAllocatorRef = *const c_void;
 type CFIndex = isize;
@@ -22,12 +23,21 @@ const kAXErrorSuccess: AXError = 0;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: CFBooleanRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
     fn CFBooleanGetTypeID() -> usize;
+    fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
         c_str: *const c_char,
@@ -51,7 +61,9 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
@@ -286,6 +298,27 @@ impl AxSession {
         }
     }
 
+    /// 触发 macOS 原生辅助功能授权弹窗，自动把系统认定的宿主进程加入“辅助功能”列表
+    pub fn prompt_accessibility_permission(&self) -> bool {
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
+            let values = [kCFBooleanTrue as *const c_void];
+            let dict = CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                ptr::null(),
+                ptr::null(),
+            );
+            let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
+            if !dict.is_null() {
+                CFRelease(dict);
+            }
+            trusted
+        }
+    }
+
     pub fn snapshot_pid(
         &self,
         pid: i32,
@@ -300,6 +333,16 @@ impl AxSession {
 
         let app_elem = AxElement::from_owned(unsafe { AXUIElementCreateApplication(pid) })
             .ok_or_else(|| anyhow!("无法为 PID {} 创建 AXUIElement", pid))?;
+
+        // 开启 Electron / Chromium 应用（如 VS Code、Chrome）的内部无障碍树暴露
+        unsafe {
+            if let Ok(attr) = cf_str("AXManualAccessibility") {
+                let _ = AXUIElementSetAttributeValue(app_elem.0, attr.0, kCFBooleanTrue);
+            }
+            if let Ok(attr) = cf_str("AXEnhancedUserInterface") {
+                let _ = AXUIElementSetAttributeValue(app_elem.0, attr.0, kCFBooleanTrue);
+            }
+        }
 
         let mut nodes = Vec::new();
         let mut new_refs = HashMap::new();

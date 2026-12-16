@@ -15,12 +15,16 @@ const SYSTEM_PROMPT: &str = r#"你是一个运行在用户本地 macOS 电脑上
 
 1. **优先 Tier 1（系统接口与 CLI）**：
    - 关闭应用：直接调用 `quit_app`（默认 force=false 优雅退出），然后可用 `list_running_apps` 核实。
-   - 禁用/启用 VS Code 扩展（如 rust-analyzer）：优先调用 `run_command`，尝试 program="code" 或 "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"，参数如 ["--disable-extension", "rust-lang.rust-analyzer"]。
-   - 如果 CLI 不可用或找不到扩展 ID，再自动切换到 Tier 2。
+   - 切换/激活应用：调用 `activate_app`。
+   - 注意：VS Code 的 `code` CLI **没有** `--enable-extension` 参数，且 `--disable-extension` 仅对新启动的临时进程生效，无法切换已打开窗口里的扩展状态。因此“启用/禁用 VS Code 扩展（如 rust-analyzer）”请直接走 **Tier 2（AX）**！
 
 2. **主力 Tier 2（原生无障碍控件树 AX）**：
-   - 先调用 `ax_snapshot` 获取目标应用的控件树和 `ref_id`（如 e1, e2）。
-   - 使用 `ax_press`、`ax_set_value`、`send_hotkey` 完成界面操作。
+   - **发送快捷键（`send_hotkey`）之前，必须先调用 `activate_app` 把目标应用切到前台**，否则快捷键会发到当前助手窗口而不是目标应用！
+   - 例如启用/禁用 VS Code 扩展：
+     1) 先 `activate_app("Visual Studio Code")`；
+     2) 再 `send_hotkey(["cmd", "shift", "x"])` 打开扩展面板；
+     3) 调用 `ax_snapshot("Visual Studio Code", max_depth=14, max_nodes=180)` 获取控件树；
+     4) 找到扩展搜索框写入插件名（如 `rust-analyzer`），再重新 `ax_snapshot` 找到对应的 `Enable` / `Disable`（启用/禁用）按钮并 `ax_press`。
    - 每次界面可能发生变化后，重新 `ax_snapshot` 验证结果，避免使用过期的 `ref_id`。
 
 3. **回复规范**：
@@ -262,11 +266,11 @@ impl AgentOrchestrator {
                 let max_depth = args
                     .get("max_depth")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(8) as usize;
+                    .unwrap_or(14) as usize;
                 let max_nodes = args
                     .get("max_nodes")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(120) as usize;
+                    .unwrap_or(180) as usize;
                 let nodes = self
                     .driver
                     .ax_snapshot(app_name, max_depth, max_nodes)
