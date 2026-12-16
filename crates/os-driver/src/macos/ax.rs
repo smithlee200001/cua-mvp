@@ -324,6 +324,7 @@ impl AxSession {
         pid: i32,
         max_depth: usize,
         max_nodes: usize,
+        filter: Option<&str>,
     ) -> Result<Vec<UiNode>> {
         if !self.check_permissions().accessibility_granted {
             return Err(anyhow!(
@@ -344,18 +345,32 @@ impl AxSession {
             }
         }
 
+        let filter_lower = filter
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        // 带关键词过滤时允许更深遍历与更大访问上限，确保能触达 Electron 底部状态栏
+        let effective_depth = if filter_lower.is_some() {
+            max_depth.max(22)
+        } else {
+            max_depth
+        };
+        let max_visited = if filter_lower.is_some() { 5000 } else { 1500 };
+
         let mut nodes = Vec::new();
         let mut new_refs = HashMap::new();
         let mut counter = 0usize;
+        let mut visited = 0usize;
 
         let windows = get_children(app_elem.0, "AXWindows");
         if windows.is_empty() {
-            // 回退遍历应用根节点
             self.walk(
                 &app_elem,
                 0,
-                max_depth,
+                effective_depth,
                 max_nodes,
+                max_visited,
+                filter_lower.as_deref(),
+                &mut visited,
                 &mut counter,
                 &mut nodes,
                 &mut new_refs,
@@ -365,13 +380,16 @@ impl AxSession {
                 self.walk(
                     win,
                     0,
-                    max_depth,
+                    effective_depth,
                     max_nodes,
+                    max_visited,
+                    filter_lower.as_deref(),
+                    &mut visited,
                     &mut counter,
                     &mut nodes,
                     &mut new_refs,
                 );
-                if nodes.len() >= max_nodes {
+                if nodes.len() >= max_nodes || visited >= max_visited {
                     break;
                 }
             }
@@ -390,25 +408,42 @@ impl AxSession {
         depth: usize,
         max_depth: usize,
         max_nodes: usize,
+        max_visited: usize,
+        filter_lower: Option<&str>,
+        visited: &mut usize,
         counter: &mut usize,
         nodes: &mut Vec<UiNode>,
         refs: &mut HashMap<String, AxElement>,
     ) {
-        if depth > max_depth || nodes.len() >= max_nodes {
+        if depth > max_depth || nodes.len() >= max_nodes || *visited >= max_visited {
             return;
         }
+        *visited += 1;
 
         let role = get_string_attr(elem.0, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
         let title = get_string_attr(elem.0, "AXTitle");
         let description = get_string_attr(elem.0, "AXDescription");
         let value = get_string_attr(elem.0, "AXValue");
         let enabled = get_bool_attr(elem.0, "AXEnabled", true);
-        let actions = get_action_names(elem.0);
 
-        let has_label = title.is_some() || description.is_some() || value.is_some();
-        let has_press = actions.iter().any(|a| a == "AXPress" || a == "AXConfirm");
+        let should_collect = if let Some(q) = filter_lower {
+            let matches = |opt: &Option<String>| {
+                opt.as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(q))
+            };
+            matches(&title) || matches(&description) || matches(&value) || role.to_lowercase().contains(q)
+        } else {
+            let has_label = title.is_some() || description.is_some() || value.is_some();
+            if is_interesting_role(&role) && has_label {
+                true
+            } else {
+                let actions = get_action_names(elem.0);
+                actions.iter().any(|a| a == "AXPress" || a == "AXConfirm")
+            }
+        };
 
-        if (is_interesting_role(&role) && (has_label || has_press)) || has_press {
+        if should_collect {
+            let actions = get_action_names(elem.0);
             *counter += 1;
             let ref_id = format!("e{}", *counter);
             if let Some(retained) = AxElement::retain_from_borrowed(elem.0) {
@@ -425,7 +460,7 @@ impl AxSession {
             }
         }
 
-        if depth < max_depth && nodes.len() < max_nodes {
+        if depth < max_depth && nodes.len() < max_nodes && *visited < max_visited {
             let children = get_children(elem.0, "AXChildren");
             for child in &children {
                 self.walk(
@@ -433,11 +468,14 @@ impl AxSession {
                     depth + 1,
                     max_depth,
                     max_nodes,
+                    max_visited,
+                    filter_lower,
+                    visited,
                     counter,
                     nodes,
                     refs,
                 );
-                if nodes.len() >= max_nodes {
+                if nodes.len() >= max_nodes || *visited >= max_visited {
                     break;
                 }
             }
@@ -454,23 +492,33 @@ impl AxSession {
         })?;
 
         let press_action = cf_str("AXPress")?;
-        let err = unsafe { AXUIElementPerformAction(elem.0, press_action.0) };
-        if err == kAXErrorSuccess {
-            return Ok(());
-        }
-
-        // 部分控件支持 AXConfirm
         let confirm_action = cf_str("AXConfirm")?;
-        let err2 = unsafe { AXUIElementPerformAction(elem.0, confirm_action.0) };
-        if err2 == kAXErrorSuccess {
-            return Ok(());
+
+        // 先尝试直接点击当前节点；若为文本叶子节点（如 Electron 菜单项里的 AXStaticText），向上最多回溯 3 层 AXParent 尝试点击
+        let mut current = AxElement::retain_from_borrowed(elem.0);
+        let mut last_err = -1;
+        for _ in 0..4 {
+            let Some(ref cur) = current else {
+                break;
+            };
+            let err = unsafe { AXUIElementPerformAction(cur.0, press_action.0) };
+            if err == kAXErrorSuccess {
+                return Ok(());
+            }
+            let err2 = unsafe { AXUIElementPerformAction(cur.0, confirm_action.0) };
+            if err2 == kAXErrorSuccess {
+                return Ok(());
+            }
+            last_err = err;
+
+            current = copy_attr(cur.0, "AXParent")
+                .and_then(|parent_cf| AxElement::retain_from_borrowed(parent_cf.0));
         }
 
         Err(anyhow!(
-            "对控件 {} 执行 AXPress/AXConfirm 失败 (AXError={}, {})",
+            "对控件 {}（含父级回溯）执行 AXPress/AXConfirm 失败 (AXError={})",
             node_ref,
-            err,
-            err2
+            last_err
         ))
     }
 

@@ -50,6 +50,7 @@ pub trait OsDriver: Send + Sync {
 
     // --- Tier 1: 系统与应用控制 ---
     async fn list_running_apps(&self) -> Result<Vec<AppInfo>>;
+    async fn get_frontmost_app(&self) -> Result<Option<String>>;
     async fn activate_app(&self, app_name: &str) -> Result<()>;
     async fn quit_app(&self, app_name: &str, force: bool) -> Result<()>;
     async fn run_command(&self, program: &str, args: &[String]) -> Result<CommandOutput>;
@@ -60,6 +61,7 @@ pub trait OsDriver: Send + Sync {
         app_name: &str,
         max_depth: usize,
         max_nodes: usize,
+        filter: Option<&str>,
     ) -> Result<Vec<UiNode>>;
     async fn ax_press(&self, node_ref: &str) -> Result<()>;
     async fn ax_set_value(&self, node_ref: &str, value: &str) -> Result<()>;

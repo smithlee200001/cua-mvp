@@ -2,7 +2,7 @@ use agent_core::{AgentEvent, AgentOrchestrator, ConfirmationRequest};
 use iced::widget::{
     button, column, container, row, rule, scrollable, text_input, Space,
 };
-use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
+use iced::{window, Alignment, Color, Element, Font, Length, Size, Subscription, Task, Theme};
 
 /// 封装 text 控件，强制开启 Shaping::Advanced 以正确渲染中文、全角标点与 Emoji
 fn text<'a>(fragment: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
@@ -47,7 +47,11 @@ pub fn main() -> iced::Result {
         .title("Computer Use - Rust Desktop Agent")
         .subscription(App::subscription)
         .theme(App::theme)
-        .window_size((820.0, 620.0));
+        .window(window::Settings {
+            size: Size::new(820.0, 620.0),
+            level: window::Level::AlwaysOnTop,
+            ..Default::default()
+        });
 
     #[cfg(target_os = "macos")]
     let app = app.default_font(Font::with_name("PingFang SC"));
@@ -79,6 +83,7 @@ struct PendingConfirmation {
 struct App {
     driver: Arc<dyn OsDriver>,
     accessibility_granted: bool,
+    always_on_top: bool,
 
     // LLM 设置
     show_settings: bool,
@@ -104,6 +109,7 @@ enum Message {
     PollEvents,
     ConfirmAction(bool),
     ToggleSettings,
+    ToggleAlwaysOnTop,
     BaseUrlChanged(String),
     ApiKeyChanged(String),
     ModelChanged(String),
@@ -121,7 +127,7 @@ impl App {
 
         let mut logs = vec![LogEntry {
             kind: LogKind::Info,
-            text: "已就绪。采用三级路由策略：优先 Tier 1（系统/CLI），其次 Tier 2（macOS 原生无障碍树 AX）。".to_string(),
+            text: "已就绪。采用无焦点优先 + 三级路由策略：优先后台系统/CLI 与 AX 无障碍树，尽量不切换前台焦点。".to_string(),
         }];
 
         if !perm.accessibility_granted {
@@ -134,6 +140,7 @@ impl App {
         let app = Self {
             driver,
             accessibility_granted: perm.accessibility_granted,
+            always_on_top: true,
             show_settings: cfg.api_key.trim().is_empty(),
             base_url: cfg.base_url,
             api_key: cfg.api_key,
@@ -173,6 +180,15 @@ impl App {
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
                 Task::none()
+            }
+            Message::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                let level = if self.always_on_top {
+                    window::Level::AlwaysOnTop
+                } else {
+                    window::Level::Normal
+                };
+                window::oldest().and_then(move |id| window::set_level(id, level))
             }
             Message::BaseUrlChanged(v) => {
                 self.base_url = v;
@@ -387,6 +403,15 @@ impl App {
 
         header_row = header_row
             .push(button(text("刷新").size(13)).on_press(Message::RefreshPermissions))
+            .push(
+                button(text(if self.always_on_top { "置顶: 开" } else { "置顶: 关" }).size(13))
+                    .on_press(Message::ToggleAlwaysOnTop)
+                    .style(if self.always_on_top {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+            )
             .push(
                 button(text(if self.show_settings { "收起设置" } else { "模型设置" }).size(13))
                     .on_press(Message::ToggleSettings),

@@ -11,24 +11,25 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const SYSTEM_PROMPT: &str = r#"你是一个运行在用户本地 macOS 电脑上的桌面端 Computer Use 智能体。
-请严格遵循“三级路由优先策略”来高效、安全地完成用户指令：
+请严格遵循**“无焦点优先 + 三级路由”**策略，在尽量不切换前台窗口、不打扰用户当前工作的前提下完成指令：
 
-1. **优先 Tier 1（系统接口与 CLI）**：
+1. **无焦点优先原则（最重要）**：
+   - **默认禁止调用 `activate_app`**，尽量保持用户当前 App 留在最前面。
+   - `ax_snapshot`、`ax_press`、`ax_set_value`、`quit_app`、`run_command` 全部支持**后台无焦点执行**。
+   - 操作任意后台应用（如 VS Code）时，**第一步直接调用 `ax_snapshot(app_name)`**，优先通过 `ax_press` 点击侧边栏/按钮、通过 `ax_set_value` 向输入框写入内容，全程不切换窗口焦点。
+   - 只有在后台 `ax_press` / `ax_set_value` 确实找不到入口或目标控件拒绝后台响应时，才允许作为最后手段调用 `send_hotkey(keys, app_name=目标应用)`（底层会自动瞬切发送后立刻恢复原前台应用）。
+
+2. **Tier 1（系统接口与 CLI）**：
    - 关闭应用：直接调用 `quit_app`（默认 force=false 优雅退出），然后可用 `list_running_apps` 核实。
-   - 切换/激活应用：调用 `activate_app`。
-   - 注意：VS Code 的 `code` CLI **没有** `--enable-extension` 参数，且 `--disable-extension` 仅对新启动的临时进程生效，无法切换已打开窗口里的扩展状态。因此“启用/禁用 VS Code 扩展（如 rust-analyzer）”请直接走 **Tier 2（AX）**！
+   - 注意：VS Code 的 `code` CLI 没有 `--enable-extension` 参数，且 `--disable-extension` 仅对新启动的临时进程有效；因此启用/禁用已打开 VS Code 里的扩展（如 rust-analyzer）请直接走 **Tier 2（后台 AX）**。
 
-2. **主力 Tier 2（原生无障碍控件树 AX）**：
-   - **发送快捷键（`send_hotkey`）之前，必须先调用 `activate_app` 把目标应用切到前台**，否则快捷键会发到当前助手窗口而不是目标应用！
-   - 例如启用/禁用 VS Code 扩展：
-     1) 先 `activate_app("Visual Studio Code")`；
-     2) 再 `send_hotkey(["cmd", "shift", "x"])` 打开扩展面板；
-     3) 调用 `ax_snapshot("Visual Studio Code", max_depth=14, max_nodes=180)` 获取控件树；
-     4) 找到扩展搜索框写入插件名（如 `rust-analyzer`），再重新 `ax_snapshot` 找到对应的 `Enable` / `Disable`（启用/禁用）按钮并 `ax_press`。
+3. **Tier 2（后台原生无障碍控件树 AX）**：
+   - 操作 VS Code、Chrome 等大界面软件时，**强烈建议给 `ax_snapshot` 传入 `filter` 关键词**（例如关闭/停止 VS Code 的 `rust-analyzer`：先 `ax_snapshot("Visual Studio Code", filter="rust-analyzer")` 精准定位左下角状态栏按钮 → `ax_press` 点开操作菜单 → 再 `ax_snapshot("Visual Studio Code", filter="Stop server")` 找到并 `ax_press` 停止服务器；或 `filter="Extensions"` 进入扩展面板操作）。
+   - 优先使用 `ax_press(ref_id)` 和 `ax_set_value(ref_id, value)` 在后台直接操作控件。
    - 每次界面可能发生变化后，重新 `ax_snapshot` 验证结果，避免使用过期的 `ref_id`。
 
-3. **回复规范**：
-   - 执行完毕后，用简洁的中文向用户汇报你做了什么、采用了哪一层方案（Tier 1 还是 Tier 2）以及最终结果。
+4. **回复规范**：
+   - 执行完毕后，用简洁的中文向用户汇报你做了什么、是否全程无焦点完成以及最终结果。
    - 如果用户拒绝了某项高危操作，请尊重用户决定并停止该操作。
 "#;
 
@@ -263,6 +264,7 @@ impl AgentOrchestrator {
             }
             "ax_snapshot" => {
                 let app_name = req_str(args, "app_name")?;
+                let filter = args.get("filter").and_then(|v| v.as_str());
                 let max_depth = args
                     .get("max_depth")
                     .and_then(|v| v.as_u64())
@@ -273,7 +275,7 @@ impl AgentOrchestrator {
                     .unwrap_or(180) as usize;
                 let nodes = self
                     .driver
-                    .ax_snapshot(app_name, max_depth, max_nodes)
+                    .ax_snapshot(app_name, max_depth, max_nodes, filter)
                     .await?;
                 Ok(serde_json::to_string_pretty(&nodes)?)
             }
@@ -296,8 +298,30 @@ impl AgentOrchestrator {
                     .iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
                     .collect();
-                self.driver.send_hotkey(&keys).await?;
-                Ok(format!("已发送快捷键: {}", keys.join("+")))
+                let target_app = args.get("app_name").and_then(|v| v.as_str());
+
+                if let Some(app_name) = target_app {
+                    // 无焦点兜底：记录原前台应用 -> 瞬切目标发送快捷键 -> 自动恢复原前台应用
+                    let prev_app = self.driver.get_frontmost_app().await.ok().flatten();
+                    self.driver.activate_app(app_name).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let res = self.driver.send_hotkey(&keys).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    if let Some(prev) = prev_app {
+                        if !prev.eq_ignore_ascii_case(app_name) {
+                            let _ = self.driver.activate_app(&prev).await;
+                        }
+                    }
+                    res?;
+                    Ok(format!(
+                        "已向 {} 瞬切发送快捷键 {} 并恢复原前台焦点",
+                        app_name,
+                        keys.join("+")
+                    ))
+                } else {
+                    self.driver.send_hotkey(&keys).await?;
+                    Ok(format!("已发送快捷键: {}", keys.join("+")))
+                }
             }
             _ => Err(anyhow!("未知工具: {}", tool_name)),
         }
@@ -375,6 +399,9 @@ mod tests {
                 pid: 1234,
             }])
         }
+        async fn get_frontmost_app(&self) -> Result<Option<String>> {
+            Ok(Some("computer-use".to_string()))
+        }
         async fn activate_app(&self, _app_name: &str) -> Result<()> {
             Ok(())
         }
@@ -396,7 +423,13 @@ mod tests {
                 stderr: String::new(),
             })
         }
-        async fn ax_snapshot(&self, _a: &str, _d: usize, _n: usize) -> Result<Vec<UiNode>> {
+        async fn ax_snapshot(
+            &self,
+            _a: &str,
+            _d: usize,
+            _n: usize,
+            _f: Option<&str>,
+        ) -> Result<Vec<UiNode>> {
             Ok(vec![])
         }
         async fn ax_press(&self, _node_ref: &str) -> Result<()> {

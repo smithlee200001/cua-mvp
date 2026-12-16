@@ -137,6 +137,24 @@ impl OsDriver for MacOsDriver {
         Ok(apps)
     }
 
+    async fn get_frontmost_app(&self) -> Result<Option<String>> {
+        let script = r#"tell application "System Events" to get name of first application process whose frontmost is true"#;
+        let out = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .await
+            .context("获取当前前台应用失败")?;
+
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
     async fn activate_app(&self, app_name: &str) -> Result<()> {
         let normalized = Self::normalize_app_alias(app_name);
         let escaped = normalized.replace('"', "\\\"");
@@ -215,12 +233,16 @@ impl OsDriver for MacOsDriver {
         app_name: &str,
         max_depth: usize,
         max_nodes: usize,
+        filter: Option<&str>,
     ) -> Result<Vec<UiNode>> {
         let pid = self.resolve_pid(app_name).await?;
         let ax = Arc::clone(&self.ax);
-        tokio::task::spawn_blocking(move || ax.snapshot_pid(pid, max_depth, max_nodes))
-            .await
-            .context("AX 快照线程异常")?
+        let filter_owned = filter.map(|s| s.to_string());
+        tokio::task::spawn_blocking(move || {
+            ax.snapshot_pid(pid, max_depth, max_nodes, filter_owned.as_deref())
+        })
+        .await
+        .context("AX 快照线程异常")?
     }
 
     async fn ax_press(&self, node_ref: &str) -> Result<()> {
