@@ -1,0 +1,510 @@
+pub mod policy;
+pub mod tools;
+
+use anyhow::{anyhow, Result};
+use llm_client::{ChatMessage, LlmClient};
+use os_driver::OsDriver;
+use policy::{assess_tool_risk, RiskLevel};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+const SYSTEM_PROMPT: &str = r#"你是一个运行在用户本地 macOS 电脑上的桌面端 Computer Use 智能体。
+请严格遵循“三级路由优先策略”来高效、安全地完成用户指令：
+
+1. **优先 Tier 1（系统接口与 CLI）**：
+   - 关闭应用：直接调用 `quit_app`（默认 force=false 优雅退出），然后可用 `list_running_apps` 核实。
+   - 禁用/启用 VS Code 扩展（如 rust-analyzer）：优先调用 `run_command`，尝试 program="code" 或 "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"，参数如 ["--disable-extension", "rust-lang.rust-analyzer"]。
+   - 如果 CLI 不可用或找不到扩展 ID，再自动切换到 Tier 2。
+
+2. **主力 Tier 2（原生无障碍控件树 AX）**：
+   - 先调用 `ax_snapshot` 获取目标应用的控件树和 `ref_id`（如 e1, e2）。
+   - 使用 `ax_press`、`ax_set_value`、`send_hotkey` 完成界面操作。
+   - 每次界面可能发生变化后，重新 `ax_snapshot` 验证结果，避免使用过期的 `ref_id`。
+
+3. **回复规范**：
+   - 执行完毕后，用简洁的中文向用户汇报你做了什么、采用了哪一层方案（Tier 1 还是 Tier 2）以及最终结果。
+   - 如果用户拒绝了某项高危操作，请尊重用户决定并停止该操作。
+"#;
+
+#[derive(Debug, Clone)]
+pub struct ConfirmationRequest {
+    pub id: String,
+    pub tool_name: String,
+    pub args_preview: String,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub enum AgentEvent {
+    StepStarted {
+        step: usize,
+        max_steps: usize,
+    },
+    Thought(String),
+    ToolStarted {
+        tier: String,
+        tool_name: String,
+        args_preview: String,
+    },
+    ToolFinished {
+        tool_name: String,
+        success: bool,
+        summary: String,
+    },
+    NeedConfirmation {
+        request: ConfirmationRequest,
+        responder: oneshot::Sender<bool>,
+    },
+    Finished(String),
+    Cancelled,
+    Error(String),
+}
+
+pub struct AgentOrchestrator {
+    llm: Arc<dyn LlmClient>,
+    driver: Arc<dyn OsDriver>,
+    max_steps: usize,
+}
+
+impl AgentOrchestrator {
+    pub fn new(llm: Arc<dyn LlmClient>, driver: Arc<dyn OsDriver>) -> Self {
+        Self {
+            llm,
+            driver,
+            max_steps: 12,
+        }
+    }
+
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps;
+        self
+    }
+
+    pub async fn run_task(
+        &self,
+        user_prompt: String,
+        event_tx: mpsc::UnboundedSender<AgentEvent>,
+        cancel: CancellationToken,
+    ) {
+        let tool_defs = tools::build_tool_definitions();
+        let mut messages = vec![
+            ChatMessage::system(SYSTEM_PROMPT),
+            ChatMessage::user(user_prompt),
+        ];
+
+        for step in 1..=self.max_steps {
+            if cancel.is_cancelled() {
+                let _ = event_tx.send(AgentEvent::Cancelled);
+                return;
+            }
+
+            let _ = event_tx.send(AgentEvent::StepStarted {
+                step,
+                max_steps: self.max_steps,
+            });
+
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(AgentEvent::Cancelled);
+                    return;
+                }
+                res = self.llm.chat(&messages, &tool_defs) => res,
+            };
+
+            let assistant_msg = match resp {
+                Ok(r) => r.message,
+                Err(e) => {
+                    let _ = event_tx.send(AgentEvent::Error(format!("大模型调用失败: {:#}", e)));
+                    return;
+                }
+            };
+
+            if let Some(content) = assistant_msg.content.as_deref() {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    let _ = event_tx.send(AgentEvent::Thought(trimmed.to_string()));
+                }
+            }
+
+            let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
+            messages.push(assistant_msg.clone());
+
+            if tool_calls.is_empty() {
+                let final_text = assistant_msg
+                    .content
+                    .unwrap_or_else(|| "任务已完成。".to_string());
+                let _ = event_tx.send(AgentEvent::Finished(final_text));
+                return;
+            }
+
+            for tc in tool_calls {
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(AgentEvent::Cancelled);
+                    return;
+                }
+
+                let tool_name = tc.function.name.clone();
+                let args: Value = serde_json::from_str(&tc.function.arguments)
+                    .unwrap_or_else(|_| json!({}));
+                let args_preview = serde_json::to_string(&args).unwrap_or_default();
+                let tier = tool_tier(&tool_name).to_string();
+
+                let risk = assess_tool_risk(&tool_name, &args);
+                if risk.level == RiskLevel::HighRisk {
+                    let (resp_tx, resp_rx) = oneshot::channel();
+                    let _ = event_tx.send(AgentEvent::NeedConfirmation {
+                        request: ConfirmationRequest {
+                            id: tc.id.clone(),
+                            tool_name: tool_name.clone(),
+                            args_preview: args_preview.clone(),
+                            reason: risk.reason,
+                        },
+                        responder: resp_tx,
+                    });
+
+                    let approved = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            let _ = event_tx.send(AgentEvent::Cancelled);
+                            return;
+                        }
+                        ans = resp_rx => ans.unwrap_or(false),
+                    };
+
+                    if !approved {
+                        let msg = "用户拒绝执行该高危操作".to_string();
+                        let _ = event_tx.send(AgentEvent::ToolFinished {
+                            tool_name: tool_name.clone(),
+                            success: false,
+                            summary: msg.clone(),
+                        });
+                        messages.push(ChatMessage::tool_result(tc.id, msg));
+                        continue;
+                    }
+                }
+
+                let _ = event_tx.send(AgentEvent::ToolStarted {
+                    tier,
+                    tool_name: tool_name.clone(),
+                    args_preview,
+                });
+
+                let exec_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = event_tx.send(AgentEvent::Cancelled);
+                        return;
+                    }
+                    r = self.execute_tool(&tool_name, &args) => r,
+                };
+
+                match exec_res {
+                    Ok(output) => {
+                        let _ = event_tx.send(AgentEvent::ToolFinished {
+                            tool_name: tool_name.clone(),
+                            success: true,
+                            summary: summarize(&output, 220),
+                        });
+                        messages.push(ChatMessage::tool_result(tc.id, output));
+                    }
+                    Err(e) => {
+                        let err_text = format!("工具执行错误: {:#}", e);
+                        let _ = event_tx.send(AgentEvent::ToolFinished {
+                            tool_name: tool_name.clone(),
+                            success: false,
+                            summary: summarize(&err_text, 220),
+                        });
+                        messages.push(ChatMessage::tool_result(tc.id, err_text));
+                    }
+                }
+            }
+        }
+
+        let _ = event_tx.send(AgentEvent::Error(format!(
+            "已达到最大执行步数限制 ({})，任务自动终止",
+            self.max_steps
+        )));
+    }
+
+    async fn execute_tool(&self, tool_name: &str, args: &Value) -> Result<String> {
+        match tool_name {
+            "list_running_apps" => {
+                let apps = self.driver.list_running_apps().await?;
+                Ok(serde_json::to_string_pretty(&apps)?)
+            }
+            "activate_app" => {
+                let app_name = req_str(args, "app_name")?;
+                self.driver.activate_app(app_name).await?;
+                Ok(format!("已激活应用: {}", app_name))
+            }
+            "quit_app" => {
+                let app_name = req_str(args, "app_name")?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.driver.quit_app(app_name, force).await?;
+                Ok(format!("已向应用 {} 发送退出指令 (force={})", app_name, force))
+            }
+            "run_command" => {
+                let program = req_str(args, "program")?;
+                let cmd_args: Vec<String> = args
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let out = self.driver.run_command(program, &cmd_args).await?;
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
+            "ax_snapshot" => {
+                let app_name = req_str(args, "app_name")?;
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8) as usize;
+                let max_nodes = args
+                    .get("max_nodes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120) as usize;
+                let nodes = self
+                    .driver
+                    .ax_snapshot(app_name, max_depth, max_nodes)
+                    .await?;
+                Ok(serde_json::to_string_pretty(&nodes)?)
+            }
+            "ax_press" => {
+                let node_ref = req_str(args, "node_ref")?;
+                self.driver.ax_press(node_ref).await?;
+                Ok(format!("已对控件 {} 执行 AXPress", node_ref))
+            }
+            "ax_set_value" => {
+                let node_ref = req_str(args, "node_ref")?;
+                let value = req_str(args, "value")?;
+                self.driver.ax_set_value(node_ref, value).await?;
+                Ok(format!("已向控件 {} 写入文本", node_ref))
+            }
+            "send_hotkey" => {
+                let keys: Vec<String> = args
+                    .get("keys")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("缺少 keys 数组参数"))?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                self.driver.send_hotkey(&keys).await?;
+                Ok(format!("已发送快捷键: {}", keys.join("+")))
+            }
+            _ => Err(anyhow!("未知工具: {}", tool_name)),
+        }
+    }
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("缺少字符串参数: {}", key))
+}
+
+fn tool_tier(name: &str) -> &'static str {
+    match name {
+        "list_running_apps" | "activate_app" | "quit_app" | "run_command" => "Tier 1",
+        "ax_snapshot" | "ax_press" | "ax_set_value" | "send_hotkey" => "Tier 2 (AX)",
+        _ => "Unknown",
+    }
+}
+
+fn summarize(s: &str, max_chars: usize) -> String {
+    let single_line = s.replace('\n', " ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use llm_client::{ChatResponse, FunctionCall, ToolCall, ToolDefinition};
+    use os_driver::{AppInfo, CommandOutput, PermissionStatus, UiNode};
+    use std::sync::Mutex;
+
+    struct MockLlm {
+        responses: Mutex<Vec<ChatMessage>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for MockLlm {
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ChatResponse> {
+            let mut guard = self.responses.lock().unwrap();
+            let msg = guard.remove(0);
+            Ok(ChatResponse { message: msg })
+        }
+    }
+
+    struct MockDriver {
+        quit_called: Mutex<Vec<(String, bool)>>,
+        commands_called: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl OsDriver for MockDriver {
+        fn check_permissions(&self) -> PermissionStatus {
+            PermissionStatus {
+                accessibility_granted: true,
+            }
+        }
+        async fn open_accessibility_settings(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn list_running_apps(&self) -> Result<Vec<AppInfo>> {
+            Ok(vec![AppInfo {
+                name: "Visual Studio Code".to_string(),
+                pid: 1234,
+            }])
+        }
+        async fn activate_app(&self, _app_name: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn quit_app(&self, app_name: &str, force: bool) -> Result<()> {
+            self.quit_called
+                .lock()
+                .unwrap()
+                .push((app_name.to_string(), force));
+            Ok(())
+        }
+        async fn run_command(&self, program: &str, args: &[String]) -> Result<CommandOutput> {
+            self.commands_called
+                .lock()
+                .unwrap()
+                .push((program.to_string(), args.to_vec()));
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: "Extension disabled".to_string(),
+                stderr: String::new(),
+            })
+        }
+        async fn ax_snapshot(&self, _a: &str, _d: usize, _n: usize) -> Result<Vec<UiNode>> {
+            Ok(vec![])
+        }
+        async fn ax_press(&self, _node_ref: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn ax_set_value(&self, _node_ref: &str, _value: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn send_hotkey(&self, _keys: &[String]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_close_vscode_tier1_flow() {
+        let llm = Arc::new(MockLlm {
+            responses: Mutex::new(vec![
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: Some("将通过 Tier 1 优雅退出 Visual Studio Code".into()),
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "quit_app".into(),
+                            arguments: r#"{"app_name":"Visual Studio Code","force":false}"#.into(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: Some("已通过 Tier 1 优雅关闭 Visual Studio Code。".into()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+            ]),
+        });
+
+        let driver = Arc::new(MockDriver {
+            quit_called: Mutex::new(vec![]),
+            commands_called: Mutex::new(vec![]),
+        });
+
+        let orchestrator = AgentOrchestrator::new(llm, driver.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        orchestrator
+            .run_task("替我关闭VSCode".into(), tx, cancel)
+            .await;
+
+        let mut finished_msg = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Finished(msg) = ev {
+                finished_msg = Some(msg);
+            }
+        }
+
+        assert!(finished_msg.is_some());
+        assert_eq!(
+            *driver.quit_called.lock().unwrap(),
+            vec![("Visual Studio Code".to_string(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_disable_rust_analyzer_safe_cli_no_prompt() {
+        let llm = Arc::new(MockLlm {
+            responses: Mutex::new(vec![
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_2".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "run_command".into(),
+                            arguments: r#"{"program":"code","args":["--disable-extension","rust-lang.rust-analyzer"]}"#.into(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: Some("已禁用 rust-analyzer 扩展。".into()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+            ]),
+        });
+
+        let driver = Arc::new(MockDriver {
+            quit_called: Mutex::new(vec![]),
+            commands_called: Mutex::new(vec![]),
+        });
+
+        let orchestrator = AgentOrchestrator::new(llm, driver.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        orchestrator
+            .run_task("关闭VSCode的rust-analyzer".into(), tx, cancel)
+            .await;
+
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::Finished(_)) {
+                saw_finished = true;
+            }
+        }
+        assert!(saw_finished);
+        assert_eq!(driver.commands_called.lock().unwrap().len(), 1);
+    }
+}

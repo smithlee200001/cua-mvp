@@ -1,0 +1,19 @@
+[package]
+name = "app-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "computer-use"
+path = "src/main.rs"
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+anyhow.workspace = true
+iced.workspace = true
+llm-client = { path = "../llm-client" }
+os-driver = { path = "../os-driver" }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
