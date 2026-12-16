@@ -1,8 +1,8 @@
 use agent_core::{AgentEvent, AgentOrchestrator, ConfirmationRequest};
 use iced::widget::{
-    button, column, container, row, rule, scrollable, text_input, Space,
+    button, column, container, row, rule, text_editor, text_input, Space,
 };
-use iced::{window, Alignment, Color, Element, Font, Length, Size, Subscription, Task, Theme};
+use iced::{clipboard, window, Alignment, Color, Element, Font, Length, Size, Subscription, Task, Theme};
 
 /// 封装 text 控件，强制开启 Shaping::Advanced 以正确渲染中文、全角标点与 Emoji
 fn text<'a>(fragment: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
@@ -59,22 +59,6 @@ pub fn main() -> iced::Result {
     app.run()
 }
 
-#[derive(Debug, Clone)]
-enum LogKind {
-    User,
-    Info,
-    Thought,
-    Tool,
-    Success,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-struct LogEntry {
-    kind: LogKind,
-    text: String,
-}
-
 struct PendingConfirmation {
     request: ConfirmationRequest,
     responder: oneshot::Sender<bool>,
@@ -94,7 +78,8 @@ struct App {
     // 任务输入与运行状态
     prompt: String,
     running: bool,
-    logs: Vec<LogEntry>,
+    log_lines: Vec<String>,
+    log_content: text_editor::Content,
     event_rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
     cancel_token: Option<CancellationToken>,
     pending_confirm: Option<PendingConfirmation>,
@@ -115,27 +100,34 @@ enum Message {
     ModelChanged(String),
     RefreshPermissions,
     OpenAccessibilitySettings,
+    LogEditorAction(text_editor::Action),
+    CopyLogs,
     ClearLogs,
     Noop,
 }
 
 impl App {
+    fn append_log(&mut self, line: impl Into<String>) {
+        self.log_lines.push(line.into());
+        self.log_content = text_editor::Content::with_text(&self.log_lines.join("\n"));
+    }
+
     fn new() -> (Self, Task<Message>) {
         let driver = create_default_driver();
         let perm = driver.check_permissions();
         let cfg = LlmConfig::from_env();
 
-        let mut logs = vec![LogEntry {
-            kind: LogKind::Info,
-            text: "已就绪。采用无焦点优先 + 三级路由策略：优先后台系统/CLI 与 AX 无障碍树，尽量不切换前台焦点。".to_string(),
-        }];
+        let mut log_lines = vec![
+            "已就绪。采用无焦点优先 + 三级路由策略：优先后台系统/CLI 与 AX 无障碍树，尽量不切换前台焦点。".to_string(),
+        ];
 
         if !perm.accessibility_granted {
-            logs.push(LogEntry {
-                kind: LogKind::Error,
-                text: "提示：当前尚未授予 macOS 辅助功能权限。Tier 1 应用退出与 CLI 仍可用，若需 Tier 2 无障碍控件树操作请点击右上角授权。".to_string(),
-            });
+            log_lines.push(
+                "提示：当前尚未授予 macOS 辅助功能权限。Tier 1 应用退出与 CLI 仍可用，若需 Tier 2 无障碍控件树操作请点击右上角授权。".to_string(),
+            );
         }
+
+        let log_content = text_editor::Content::with_text(&log_lines.join("\n"));
 
         let app = Self {
             driver,
@@ -147,7 +139,8 @@ impl App {
             model: cfg.model,
             prompt: String::new(),
             running: false,
-            logs,
+            log_lines,
+            log_content,
             event_rx: None,
             cancel_token: None,
             pending_confirm: None,
@@ -215,8 +208,17 @@ impl App {
                     |_| Message::Noop,
                 )
             }
+            Message::LogEditorAction(action) => {
+                // 只允许选中、滚动与复制等只读操作，禁止用户误改日志内容
+                if !action.is_edit() {
+                    self.log_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyLogs => clipboard::write(self.log_lines.join("\n")),
             Message::ClearLogs => {
-                self.logs.clear();
+                self.log_lines.clear();
+                self.log_content = text_editor::Content::new();
                 Task::none()
             }
             Message::RunTask => {
@@ -234,18 +236,12 @@ impl App {
                 let llm = match OpenAiCompatibleClient::new(llm_cfg) {
                     Ok(c) => Arc::new(c),
                     Err(e) => {
-                        self.logs.push(LogEntry {
-                            kind: LogKind::Error,
-                            text: format!("初始化模型客户端失败: {:#}", e),
-                        });
+                        self.append_log(format!("✗ 初始化模型客户端失败: {:#}", e));
                         return Task::none();
                     }
                 };
 
-                self.logs.push(LogEntry {
-                    kind: LogKind::User,
-                    text: format!("指令: {}", user_prompt),
-                });
+                self.append_log(format!("▶ 指令: {}", user_prompt));
                 self.prompt.clear();
                 self.running = true;
                 self.pending_confirm = None;
@@ -272,75 +268,53 @@ impl App {
                 }
                 self.running = false;
                 self.event_rx = None;
-                self.logs.push(LogEntry {
-                    kind: LogKind::Error,
-                    text: "已触发紧急停止，任务中止。".to_string(),
-                });
+                self.append_log("✗ 已触发紧急停止，任务中止。");
                 Task::none()
             }
             Message::ConfirmAction(approved) => {
                 if let Some(pending) = self.pending_confirm.take() {
-                    self.logs.push(LogEntry {
-                        kind: if approved {
-                            LogKind::Info
-                        } else {
-                            LogKind::Error
-                        },
-                        text: format!(
-                            "高危操作 [{}]：用户已{}",
-                            pending.request.tool_name,
-                            if approved { "允许" } else { "拒绝" }
-                        ),
-                    });
+                    self.append_log(format!(
+                        "高危操作 [{}]：用户已{}",
+                        pending.request.tool_name,
+                        if approved { "允许" } else { "拒绝" }
+                    ));
                     let _ = pending.responder.send(approved);
                 }
                 Task::none()
             }
             Message::PollEvents => {
                 let mut finished = false;
+                let mut new_lines = Vec::new();
                 if let Some(rx) = self.event_rx.as_mut() {
                     while let Ok(ev) = rx.try_recv() {
                         match ev {
                             AgentEvent::StepStarted { step, max_steps } => {
-                                self.logs.push(LogEntry {
-                                    kind: LogKind::Info,
-                                    text: format!("--- 第 {}/{} 步 ---", step, max_steps),
-                                });
+                                new_lines.push(format!("--- 第 {}/{} 步 ---", step, max_steps));
                             }
                             AgentEvent::Thought(t) => {
-                                self.logs.push(LogEntry {
-                                    kind: LogKind::Thought,
-                                    text: format!("思考: {}", t),
-                                });
+                                new_lines.push(format!("思考: {}", t));
                             }
                             AgentEvent::ToolStarted {
                                 tier,
                                 tool_name,
                                 args_preview,
                             } => {
-                                self.logs.push(LogEntry {
-                                    kind: LogKind::Tool,
-                                    text: format!("[{}] 调用 {} {}", tier, tool_name, args_preview),
-                                });
+                                new_lines.push(format!(
+                                    "[{}] 调用 {} {}",
+                                    tier, tool_name, args_preview
+                                ));
                             }
                             AgentEvent::ToolFinished {
                                 tool_name,
                                 success,
                                 summary,
                             } => {
-                                self.logs.push(LogEntry {
-                                    kind: if success {
-                                        LogKind::Success
-                                    } else {
-                                        LogKind::Error
-                                    },
-                                    text: format!(
-                                        "{} {}: {}",
-                                        if success { "✓" } else { "✗" },
-                                        tool_name,
-                                        summary
-                                    ),
-                                });
+                                new_lines.push(format!(
+                                    "{} {}: {}",
+                                    if success { "✓" } else { "✗" },
+                                    tool_name,
+                                    summary
+                                ));
                             }
                             AgentEvent::NeedConfirmation { request, responder } => {
                                 self.pending_confirm = Some(PendingConfirmation {
@@ -349,24 +323,23 @@ impl App {
                                 });
                             }
                             AgentEvent::Finished(msg) => {
-                                self.logs.push(LogEntry {
-                                    kind: LogKind::Success,
-                                    text: format!("完成: {}", msg),
-                                });
+                                new_lines.push(format!("✓ 完成: {}", msg));
                                 finished = true;
                             }
                             AgentEvent::Cancelled => {
                                 finished = true;
                             }
                             AgentEvent::Error(err) => {
-                                self.logs.push(LogEntry {
-                                    kind: LogKind::Error,
-                                    text: format!("错误: {}", err),
-                                });
+                                new_lines.push(format!("✗ 错误: {}", err));
                                 finished = true;
                             }
                         }
                     }
+                }
+                if !new_lines.is_empty() {
+                    self.log_lines.extend(new_lines);
+                    self.log_content =
+                        text_editor::Content::with_text(&self.log_lines.join("\n"));
                 }
                 if finished {
                     self.running = false;
@@ -489,6 +462,9 @@ impl App {
                 .on_press(Message::QuickPrompt("列出当前正在运行的应用".into()))
                 .style(button::secondary),
             Space::new().width(Length::Fill),
+            button(text("复制日志").size(12))
+                .on_press(Message::CopyLogs)
+                .style(button::secondary),
             button(text("清空日志").size(12))
                 .on_press(Message::ClearLogs)
                 .style(button::secondary),
@@ -528,25 +504,12 @@ impl App {
             content = content.push(confirm_box);
         }
 
-        // 执行日志时间线
-        let mut log_col = column![].spacing(6);
-        for entry in &self.logs {
-            let color = match entry.kind {
-                LogKind::User => Color::from_rgb(0.45, 0.75, 1.0),
-                LogKind::Info => Color::from_rgb(0.72, 0.72, 0.78),
-                LogKind::Thought => Color::from_rgb(0.85, 0.80, 0.55),
-                LogKind::Tool => Color::from_rgb(0.75, 0.60, 1.0),
-                LogKind::Success => Color::from_rgb(0.40, 0.88, 0.55),
-                LogKind::Error => Color::from_rgb(0.95, 0.45, 0.45),
-            };
-            log_col = log_col.push(text(&entry.text).size(13).color(color));
-        }
-
-        let log_view = container(scrollable(log_col).height(Length::Fill))
-            .padding(12)
-            .width(Length::Fill)
+        // 可选中、可复制的执行日志窗口（支持鼠标拖选 + Cmd+C 以及“复制日志”按钮）
+        let log_view = text_editor(&self.log_content)
+            .on_action(Message::LogEditorAction)
             .height(Length::Fill)
-            .style(container::rounded_box);
+            .padding(12)
+            .size(13);
 
         content = content.push(log_view);
 
